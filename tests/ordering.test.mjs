@@ -267,6 +267,14 @@ describe('menu item upload & catalog validation', () => {
       'biryani-badshah-patna/menu-items/1797000000001-___.jpg'
     )
   })
+
+  it('scales oversized dish photos while preserving aspect ratio', async () => {
+    const { computeTargetDimensions } = await import('../src/lib/client/imageOptimizer.ts')
+    assert.deepEqual(computeTargetDimensions(4000, 3000, 1200), { width: 1200, height: 900 })
+    assert.deepEqual(computeTargetDimensions(1500, 3000, 1200), { width: 600, height: 1200 })
+    assert.deepEqual(computeTargetDimensions(800, 600, 1200), { width: 800, height: 600 })
+    assert.deepEqual(computeTargetDimensions(0, 0, 1200), { width: 1200, height: 1200 })
+  })
 })
 
 describe('table anti-collision & cart isolation', () => {

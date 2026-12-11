@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { formatPaise } from '@/lib/ordering/rules.mjs'
 import { normalizeImageUrl } from '@/lib/ordering/validation'
+import { optimizeImageForUpload } from '@/lib/client/imageOptimizer'
 
 interface Category {
   id: string
@@ -74,9 +75,11 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
   const [fVeg, setFVeg] = useState('none')
   const [fFeatured, setFFeatured] = useState(false)
   const [fImageUrl, setFImageUrl] = useState('')
+  const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null)
   const [uploadingImage, setUploadingImage] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const previewObjectUrlRef = useRef<string | null>(null)
 
   // Ordering config
   const [taxPct, setTaxPct] = useState('5')
@@ -106,9 +109,23 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
     }
   }
 
+  const clearLocalPreview = () => {
+    if (previewObjectUrlRef.current) {
+      URL.revokeObjectURL(previewObjectUrlRef.current)
+      previewObjectUrlRef.current = null
+    }
+    setLocalPreviewUrl(null)
+  }
+
   useEffect(() => {
     const raf = requestAnimationFrame(() => load())
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (previewObjectUrlRef.current) {
+        URL.revokeObjectURL(previewObjectUrlRef.current)
+        previewObjectUrlRef.current = null
+      }
+    }
   }, [])
 
   const addCategory = async (e: React.FormEvent) => {
@@ -133,6 +150,7 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
     setFVeg('none')
     setFFeatured(false)
     setFImageUrl('')
+    clearLocalPreview()
     setUploadError(null)
     setShowItemForm(true)
   }
@@ -146,6 +164,7 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
     setFVeg(item.veg)
     setFFeatured(item.featured)
     setFImageUrl(item.imageUrl || '')
+    clearLocalPreview()
     setUploadError(null)
     setShowItemForm(true)
   }
@@ -154,11 +173,17 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
     const file = e.target.files?.[0]
     if (!file) return
 
+    clearLocalPreview()
+    const objectUrl = URL.createObjectURL(file)
+    previewObjectUrlRef.current = objectUrl
+    setLocalPreviewUrl(objectUrl)
     setUploadingImage(true)
     setUploadError(null)
+
     try {
+      const optimizedFile = await optimizeImageForUpload(file)
       const formData = new FormData()
-      formData.append('file', file)
+      formData.append('file', optimizedFile)
 
       const res = await fetch('/api/business/upload', {
         method: 'POST',
@@ -174,6 +199,7 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Failed to upload image')
     } finally {
+      clearLocalPreview()
       setUploadingImage(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
     }
@@ -448,10 +474,13 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
                   <Label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                     <ImageIcon className="w-4 h-4 text-amber-500" /> Dish Photo
                   </Label>
-                  {fImageUrl && (
+                  {fImageUrl && !uploadingImage && (
                     <button
                       type="button"
-                      onClick={() => setFImageUrl('')}
+                      onClick={() => {
+                        setFImageUrl('')
+                        clearLocalPreview()
+                      }}
                       className="text-[11px] text-rose-400 hover:text-rose-300 flex items-center gap-1 cursor-pointer transition-colors"
                     >
                       <Trash2 className="w-3 h-3" /> Remove image
@@ -465,17 +494,28 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
                   </p>
                 )}
 
-                {fImageUrl ? (
+                {(localPreviewUrl || fImageUrl) ? (
                   <div className="flex items-center gap-3 p-2 rounded-lg bg-slate-900 border border-slate-800">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={fImageUrl}
-                      alt="Preview"
-                      referrerPolicy="no-referrer"
-                      className="w-16 h-16 rounded-lg object-cover border border-slate-700 bg-slate-950 shrink-0"
-                    />
+                    <div className="relative shrink-0">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={localPreviewUrl || fImageUrl}
+                        alt="Preview"
+                        referrerPolicy="no-referrer"
+                        className={`w-16 h-16 rounded-lg object-cover border border-slate-700 bg-slate-950 transition-opacity ${
+                          uploadingImage ? 'opacity-60' : 'opacity-100'
+                        }`}
+                      />
+                      {uploadingImage && (
+                        <div className="absolute inset-0 flex items-center justify-center rounded-lg bg-slate-950/50">
+                          <Loader2 className="w-5 h-5 text-amber-400 animate-spin" />
+                        </div>
+                      )}
+                    </div>
                     <div className="flex-1 min-w-0 space-y-1">
-                      <p className="text-xs text-slate-300 font-medium truncate">{fImageUrl}</p>
+                      <p className="text-xs text-slate-300 font-medium truncate">
+                        {uploadingImage ? 'Optimizing & uploading photo…' : fImageUrl}
+                      </p>
                       <div className="flex gap-2">
                         <Button
                           type="button"
@@ -561,9 +601,10 @@ export default function OrderMenuTab({ onRefresh }: { onRefresh: () => void }) {
                   </Button>
                   <Button
                     type="submit"
-                    className="bg-amber-600 hover:bg-amber-700 text-white text-xs rounded-xl cursor-pointer px-4"
+                    disabled={uploadingImage}
+                    className="bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs rounded-xl cursor-pointer px-4"
                   >
-                    {editing ? 'Save Changes' : 'Create Item'}
+                    {uploadingImage ? 'Uploading…' : editing ? 'Save Changes' : 'Create Item'}
                   </Button>
                 </div>
               </div>

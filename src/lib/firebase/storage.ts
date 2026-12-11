@@ -1,5 +1,6 @@
 import 'server-only'
 import { randomUUID } from 'crypto'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import { getAdminStorage } from './admin'
 import {
   formatStorageUploadFailure,
@@ -10,16 +11,29 @@ import {
 } from './storage-helpers'
 
 // ==============================================================================
-// Resilient Storage Engine (Firebase Storage + Supabase Storage Fallback)
-// Ensures menu item images and assets upload reliably without failing if
-// Firebase Storage is not yet initialized or exceeds free tier quotas.
+// High-Speed Storage Engine (Supabase Storage Primary + Firebase Storage Fallback)
+// Prioritizes active Supabase Storage (cached client singleton) to avoid
+// multi-second cold-start GCS 404 failures, while supporting Firebase fallback
+// (or primary when STORAGE_PRIMARY=firebase).
 // ==============================================================================
 
 const SUPABASE_BUCKET = 'menu-items'
-const FIREBASE_MISSING_TTL_MS = 10 * 60 * 1000 // Skip missing bucket checks for 10 min
+const FIREBASE_MISSING_TTL_MS = 10 * 60 * 1000
+
+interface CachedSupabaseClient {
+  cacheKey: string
+  supabase: SupabaseClient
+  url: string
+  bucket: string
+}
 
 declare global {
   var __rp_firebaseBucketMissingAt: number | undefined
+  var __rp_supabaseStorageCache: CachedSupabaseClient | undefined
+}
+
+function isFirebasePrimaryConfigured(): boolean {
+  return process.env.STORAGE_PRIMARY?.trim().toLowerCase() === 'firebase'
 }
 
 function isFirebaseBucketKnownMissing(): boolean {
@@ -38,7 +52,7 @@ function getStorageBucket() {
   return getAdminStorage().bucket(bucketName)
 }
 
-async function getSupabaseClient() {
+async function getSupabaseClient(): Promise<CachedSupabaseClient | null> {
   const supabaseUrl = sanitizeBaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL)
   const supabaseKey =
     sanitizeHeaderSecret(process.env.SUPABASE_SERVICE_ROLE_KEY) ||
@@ -48,17 +62,22 @@ async function getSupabaseClient() {
     return null
   }
 
+  const cacheKey = `${supabaseUrl}|${supabaseKey}`
+  if (globalThis.__rp_supabaseStorageCache?.cacheKey === cacheKey) {
+    return globalThis.__rp_supabaseStorageCache
+  }
+
   const { createClient } = await import('@supabase/supabase-js')
-  return {
+  const cached: CachedSupabaseClient = {
+    cacheKey,
     supabase: createClient(supabaseUrl, supabaseKey),
     url: supabaseUrl,
     bucket: SUPABASE_BUCKET,
   }
+  globalThis.__rp_supabaseStorageCache = cached
+  return cached
 }
 
-/**
- * Upload to Supabase Storage as a resilient zero-quota-cost fallback.
- */
 async function uploadToSupabaseStorage(
   cleanPath: string,
   data: Buffer,
@@ -71,7 +90,11 @@ async function uploadToSupabaseStorage(
 
   const { error } = await client.supabase.storage
     .from(client.bucket)
-    .upload(cleanPath, data, { contentType, upsert: true })
+    .upload(cleanPath, data, {
+      contentType,
+      upsert: true,
+      cacheControl: '31536000',
+    })
 
   if (error) {
     throw new Error(`Supabase Storage upload error: ${error.message}`)
@@ -83,8 +106,45 @@ async function uploadToSupabaseStorage(
   return pubData.publicUrl
 }
 
+async function uploadToFirebaseStorage(
+  cleanPath: string,
+  data: Buffer,
+  contentType: string
+): Promise<string> {
+  if (isFirebaseBucketKnownMissing()) {
+    throw new Error('Firebase Storage bucket not provisioned (cached 404)')
+  }
+
+  try {
+    const bucket = getStorageBucket()
+    const file = bucket.file(cleanPath)
+    const downloadToken = randomUUID()
+
+    await file.save(data, {
+      resumable: false,
+      metadata: {
+        contentType,
+        cacheControl: 'public, max-age=31536000',
+        metadata: {
+          firebaseStorageDownloadTokens: downloadToken,
+        },
+      },
+    })
+
+    await file.makePublic().catch(() => {})
+
+    const encodedPath = encodeURIComponent(cleanPath)
+    return `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodedPath}?alt=media&token=${downloadToken}`
+  } catch (error: unknown) {
+    if (isBucketMissingError(error)) {
+      globalThis.__rp_firebaseBucketMissingAt = Date.now()
+    }
+    throw error
+  }
+}
+
 /**
- * Upload a file to Storage (Firebase Storage when provisioned, with resilient Supabase fallback).
+ * Upload a file to Storage (Supabase primary for minimal latency, with Firebase fallback).
  */
 export async function uploadFile(
   path: string,
@@ -92,48 +152,42 @@ export async function uploadFile(
   contentType: string
 ): Promise<string> {
   const cleanPath = path.replace(/^\/+/, '')
-  let firebaseError: unknown = null
 
-  // 1. Try Firebase Storage unless bucket was recently confirmed missing
-  if (!isFirebaseBucketKnownMissing()) {
+  if (isFirebasePrimaryConfigured()) {
     try {
-      const bucket = getStorageBucket()
-      const file = bucket.file(cleanPath)
-      const downloadToken = randomUUID()
-
-      await file.save(data, {
-        metadata: {
-          contentType,
-          metadata: {
-            firebaseStorageDownloadTokens: downloadToken,
-          },
-        },
-      })
-
-      // Attempt public access for standard GCS ACLs if allowed
-      await file.makePublic().catch(() => {})
-
-      const encodedPath = encodeURIComponent(cleanPath)
-      return `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodedPath}?alt=media&token=${downloadToken}`
-    } catch (error: unknown) {
-      firebaseError = error
-      if (isBucketMissingError(error)) {
-        globalThis.__rp_firebaseBucketMissingAt = Date.now()
+      return await uploadToFirebaseStorage(cleanPath, data, contentType)
+    } catch (firebaseError: unknown) {
+      try {
+        return await uploadToSupabaseStorage(cleanPath, data, contentType)
+      } catch (supabaseError: unknown) {
+        console.error('All storage options failed:', { firebaseError, supabaseError })
+        throw new Error(formatStorageUploadFailure(firebaseError, supabaseError))
       }
-      console.warn(
-        'Firebase Storage unavailable or uninitialized. Falling back to Supabase Storage...',
-        error instanceof Error ? error.message : error
-      )
     }
   }
 
-  // 2. Resilient fallback / primary active bucket in Supabase Storage
+  // Fast path: upload directly to active Supabase Storage (skips dead GCS roundtrips)
+  let supabaseError: unknown = null
+  const supabaseClient = await getSupabaseClient()
+  if (supabaseClient) {
+    try {
+      return await uploadToSupabaseStorage(cleanPath, data, contentType)
+    } catch (err: unknown) {
+      supabaseError = err
+      console.warn('Supabase Storage upload failed, attempting Firebase fallback:', err)
+    }
+  }
+
   try {
-    const fallbackUrl = await uploadToSupabaseStorage(cleanPath, data, contentType)
-    return fallbackUrl
-  } catch (fallbackError: unknown) {
-    console.error('All storage options failed:', { firebaseError, fallbackError })
-    throw new Error(formatStorageUploadFailure(firebaseError, fallbackError))
+    return await uploadToFirebaseStorage(cleanPath, data, contentType)
+  } catch (firebaseError: unknown) {
+    console.error('All storage options failed:', { firebaseError, supabaseError })
+    throw new Error(
+      formatStorageUploadFailure(
+        firebaseError,
+        supabaseError ?? new Error('Supabase storage credentials not configured')
+      )
+    )
   }
 }
 
@@ -143,16 +197,6 @@ export async function uploadFile(
 export async function deleteFile(path: string): Promise<void> {
   const cleanPath = path.replace(/^\/+/, '')
 
-  if (!isFirebaseBucketKnownMissing()) {
-    try {
-      const bucket = getStorageBucket()
-      const file = bucket.file(cleanPath)
-      await file.delete().catch(() => {})
-    } catch (err) {
-      console.warn('Firebase storage delete warning:', err)
-    }
-  }
-
   try {
     const client = await getSupabaseClient()
     if (client) {
@@ -161,6 +205,16 @@ export async function deleteFile(path: string): Promise<void> {
   } catch (err) {
     console.warn('Supabase storage delete warning:', err)
   }
+
+  if (isFirebasePrimaryConfigured() && !isFirebaseBucketKnownMissing()) {
+    try {
+      const bucket = getStorageBucket()
+      const file = bucket.file(cleanPath)
+      await file.delete().catch(() => {})
+    } catch (err) {
+      console.warn('Firebase storage delete warning:', err)
+    }
+  }
 }
 
 /**
@@ -168,17 +222,6 @@ export async function deleteFile(path: string): Promise<void> {
  */
 export async function fileExists(path: string): Promise<boolean> {
   const cleanPath = path.replace(/^\/+/, '')
-
-  if (!isFirebaseBucketKnownMissing()) {
-    try {
-      const bucket = getStorageBucket()
-      const file = bucket.file(cleanPath)
-      const [exists] = await file.exists()
-      if (exists) return true
-    } catch {
-      // continue to Supabase check
-    }
-  }
 
   try {
     const client = await getSupabaseClient()
@@ -189,10 +232,21 @@ export async function fileExists(path: string): Promise<boolean> {
       const { data } = await client.supabase.storage
         .from(client.bucket)
         .list(dir, { search: filename })
-      return Boolean(data?.some((item) => item.name === filename))
+      if (data?.some((item) => item.name === filename)) return true
     }
   } catch {
-    // continue
+    // fall through to Firebase check if configured
+  }
+
+  if (isFirebasePrimaryConfigured() && !isFirebaseBucketKnownMissing()) {
+    try {
+      const bucket = getStorageBucket()
+      const file = bucket.file(cleanPath)
+      const [exists] = await file.exists()
+      return exists
+    } catch {
+      return false
+    }
   }
 
   return false
@@ -204,7 +258,7 @@ export async function fileExists(path: string): Promise<boolean> {
 export function getPublicUrl(path: string): string {
   const cleanPath = path.replace(/^\/+/, '')
   const supabaseUrl = sanitizeBaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL)
-  if (isFirebaseBucketKnownMissing() && supabaseUrl) {
+  if (!isFirebasePrimaryConfigured() && supabaseUrl) {
     return `${supabaseUrl}/storage/v1/object/public/${SUPABASE_BUCKET}/${cleanPath}`
   }
   const bucketName =
@@ -219,6 +273,20 @@ export function getPublicUrl(path: string): string {
 export async function getSignedUrl(path: string, expiresInMinutes = 60): Promise<string> {
   const cleanPath = path.replace(/^\/+/, '')
 
+  if (!isFirebasePrimaryConfigured()) {
+    try {
+      const client = await getSupabaseClient()
+      if (client) {
+        const { data } = await client.supabase.storage
+          .from(client.bucket)
+          .createSignedUrl(cleanPath, expiresInMinutes * 60)
+        if (data?.signedUrl) return data.signedUrl
+      }
+    } catch {
+      // fall back below
+    }
+  }
+
   if (!isFirebaseBucketKnownMissing()) {
     try {
       const bucket = getStorageBucket()
@@ -229,20 +297,8 @@ export async function getSignedUrl(path: string, expiresInMinutes = 60): Promise
       })
       return url
     } catch {
-      // fall back to Supabase signed URL
+      // fall back to public URL
     }
-  }
-
-  try {
-    const client = await getSupabaseClient()
-    if (client) {
-      const { data } = await client.supabase.storage
-        .from(client.bucket)
-        .createSignedUrl(cleanPath, expiresInMinutes * 60)
-      if (data?.signedUrl) return data.signedUrl
-    }
-  } catch {
-    // fall back to public URL
   }
 
   return getPublicUrl(path)
