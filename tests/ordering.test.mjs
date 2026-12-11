@@ -238,6 +238,35 @@ describe('menu item upload & catalog validation', () => {
     assert.match(combined, /Supabase: Invalid header value/)
     assert.match(combined, /Firebase: The specified bucket does not exist/)
   })
+
+  it('namespaces menu upload paths by restaurant slug from config.json', async () => {
+    const { buildMenuUploadPath, sanitizeStorageSlug } = await import('../src/lib/firebase/storage-helpers.ts')
+    const cfg = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'))
+
+    assert.equal(cfg.slug, 'biryani-badshah-patna')
+    assert.equal(
+      buildMenuUploadPath({
+        slug: cfg.slug,
+        fileName: 'Chicken Dum Biryani!.png',
+        ext: 'png',
+        timestamp: 1797000000000,
+      }),
+      'biryani-badshah-patna/menu-items/1797000000000-Chicken_Dum_Biryani_.png'
+    )
+
+    // Traversal / unsafe characters in slug or filename are stripped cleanly
+    assert.equal(sanitizeStorageSlug('../../../etc/passwd'), 'etc-passwd')
+    assert.equal(sanitizeStorageSlug(''), 'restaurant')
+    assert.equal(
+      buildMenuUploadPath({
+        slug: cfg.slug,
+        fileName: '....jpg',
+        ext: 'jpg',
+        timestamp: 1797000000001,
+      }),
+      'biryani-badshah-patna/menu-items/1797000000001-___.jpg'
+    )
+  })
 })
 
 describe('table anti-collision & cart isolation', () => {

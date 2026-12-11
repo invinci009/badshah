@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { getRestaurantConfig } from '@/config/loader'
 import { getSessionFromRequest } from '@/lib/firebase/auth'
 import { uploadFile } from '@/lib/firebase/storage'
+import { buildMenuUploadPath } from '@/lib/firebase/storage-helpers'
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5MB
 const MIME_TO_EXT: Record<string, string> = {
@@ -43,11 +45,12 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const safeBase = file.name
-      .replace(/\.[^/.]+$/, '')
-      .replace(/[^a-zA-Z0-9_-]/g, '_')
-      .slice(0, 30)
-    const filePath = `menu-items/${Date.now()}-${safeBase || 'image'}.${safeExt}`
+    const { slug } = getRestaurantConfig()
+    const filePath = buildMenuUploadPath({
+      slug,
+      fileName: file.name,
+      ext: safeExt,
+    })
 
     const arrayBuffer = await file.arrayBuffer()
     const buffer = Buffer.from(arrayBuffer)

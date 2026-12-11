@@ -66,3 +66,30 @@ export function formatStorageUploadFailure(
     firebaseError instanceof Error ? firebaseError.message : String(firebaseError)
   return `Upload failed (Supabase: ${sbMsg}; Firebase: ${fbMsg})`
 }
+
+export function sanitizeStorageSlug(rawSlug: string | undefined): string {
+  const cleaned = (rawSlug || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 60)
+  return cleaned || 'restaurant'
+}
+
+export function buildMenuUploadPath(params: {
+  slug?: string
+  fileName: string
+  ext: string
+  timestamp?: number
+}): string {
+  const safeSlug = sanitizeStorageSlug(params.slug)
+  const safeExt = params.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg'
+  const safeBase = params.fileName
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 30)
+  const ts = params.timestamp ?? Date.now()
+  return `${safeSlug}/menu-items/${ts}-${safeBase || 'image'}.${safeExt}`
+}
