@@ -193,6 +193,51 @@ describe('menu item upload & catalog validation', () => {
     const res3 = orderMenuItemUpsertSchema.safeParse(itemWithUrlImage)
     assert.ok(res3.success, 'Item with URL image should be valid')
   })
+
+  it('sanitizes corrupted storage env vars and surfaces real fallback errors', async () => {
+    const {
+      sanitizeEnvValue,
+      sanitizeHeaderSecret,
+      sanitizeBaseUrl,
+      isBucketMissingError,
+      formatStorageUploadFailure,
+    } = await import('../src/lib/firebase/storage-helpers.ts')
+
+    // Strips trailing inline .env comments pasted into Vercel env settings
+    assert.equal(
+      sanitizeHeaderSecret('eyJhbGciOiJIUzI1NiJ9.payload.sig  # Firebase Client (biryani-badshah-9af60)'),
+      'eyJhbGciOiJIUzI1NiJ9.payload.sig'
+    )
+    // Strips multiline env pastes and quotes
+    assert.equal(
+      sanitizeHeaderSecret('"eyJtoken.abc.xyz"\n\n# Next section'),
+      'eyJtoken.abc.xyz'
+    )
+    assert.equal(
+      sanitizeEnvValue('  "biryani-badshah-9af60.firebasestorage.app"  '),
+      'biryani-badshah-9af60.firebasestorage.app'
+    )
+    assert.equal(
+      sanitizeBaseUrl(' https://kkubvcssobtonsqdadba.supabase.co/  '),
+      'https://kkubvcssobtonsqdadba.supabase.co'
+    )
+
+    // Detects 404 GCS bucket not found errors accurately
+    assert.equal(isBucketMissingError({ code: 404, message: 'Not Found' }), true)
+    assert.equal(
+      isBucketMissingError(new Error('{ "error": { "code": 404, "message": "The specified bucket does not exist." } }')),
+      true
+    )
+    assert.equal(isBucketMissingError(new Error('Permission denied')), false)
+
+    // Never hides fallback error behind primary Firebase error
+    const combined = formatStorageUploadFailure(
+      new Error('The specified bucket does not exist.'),
+      new Error('Invalid header value')
+    )
+    assert.match(combined, /Supabase: Invalid header value/)
+    assert.match(combined, /Firebase: The specified bucket does not exist/)
+  })
 })
 
 describe('table anti-collision & cart isolation', () => {

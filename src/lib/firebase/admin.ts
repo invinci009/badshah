@@ -60,7 +60,7 @@ export function getFirebaseAdminApp(): App {
 
     adminApp = initializeApp({
       credential: cert(serviceAccount),
-      storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+      storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET?.trim(),
     })
   }
   return getApps()[0]
